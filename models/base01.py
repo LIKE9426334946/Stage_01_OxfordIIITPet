@@ -1,4 +1,4 @@
-# 自己写的U-Net+ResNet18网络，作为基线
+# 自己写的U-Net网络，作为基线
 import torch
 from torch import Tensor, nn
 
@@ -80,5 +80,5 @@ if __name__ == "__main__":
     model = BaseModel_01(3, 10).eval()
     with torch.no_grad():
         logits = model(x)
-        torch.onnx.export(model, (x,), "base01.onnx", external_data=False)
+        torch.onnx.export(model, (x,), "onnx/base01.onnx", external_data=False)
         print(logits.shape)

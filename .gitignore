@@ -4,3 +4,5 @@ data/
 runs/
 onnx/
 _temp/
+*.onnx
+
