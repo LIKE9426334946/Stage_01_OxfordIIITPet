@@ -38,7 +38,7 @@ class UpBlock(nn.Module):
         return x
 
 
-class UNet(nn.Module):
+class BaseModel_01(nn.Module):
     def __init__(self, in_channels, out_channels):
         super().__init__()
         self.enc1 = DoubleConv(in_channels, 64)
@@ -77,7 +77,7 @@ class UNet(nn.Module):
 
 if __name__ == "__main__":
     x = torch.randn(4, 3, 256, 256)
-    model = UNet(3, 10).eval()
+    model = BaseModel_01(3, 10).eval()
     with torch.no_grad():
         logits = model(x)
         torch.onnx.export(model, (x,), "base01.onnx", external_data=False)
