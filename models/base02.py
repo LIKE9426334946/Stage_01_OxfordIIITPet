@@ -93,11 +93,11 @@ class BaseModel_02(nn.Module):
 
 
 if __name__ == "__main__":
-    model = BaseModel_02(3, 21)
+    x = torch.randn(1, 3, 256, 256)
+    model = BaseModel_02(3, 3).eval()
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"可训练参数量: {trainable_params / 1e6:.2f} M")  # 38.16M
-    x = torch.randn(2, 3, 256, 256)
-
-    with torch.no_grad():
-        model(x)
-        torch.onnx.export(model, (x,), "onnx/02.onnx", external_data=False)
+    print(f"可训练参数量: {trainable_params / 1e6:.2f} M")  # 14.33 M
+    # with torch.no_grad():
+    #     logits = model(x)
+    #     torch.onnx.export(model, (x,), "onnx/base01.onnx", external_data=False)
+    #     print(logits.shape)
