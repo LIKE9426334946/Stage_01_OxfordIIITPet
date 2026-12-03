@@ -1,14 +1,4 @@
-"""基于 MSBANet 的语义分割模型。原文 https://doi.org/10.1038/s41598-025-33943-2
-
-在项目根目录运行
-    python -m models.base03                  # 同一输入演示、导出 onnx/base03.onnx
-    python -m models.base03 --train          # 项目数据与配置，使用 ImageNet 权重
-    python -m models.base03 --train --no-pretrained  # 随机初始化编码器
-
-model(images) 返回原图尺寸的 logits。二分类联合训练用
-    logits, edge_logits = model(images, return_edge=True)
-    loss = binary_boundary_loss(logits, edge_logits, masks)
-"""
+"""基于 MSBANet 的语义分割网络。原文 https://doi.org/10.1038/s41598-025-33943-2"""
 
 import math
 
@@ -147,7 +137,7 @@ class DifferenceGuidedFusion(nn.Module):
 
 
 class UncertaintyBoundaryHead(nn.Module):
-    """粗分割熵 × 可监督边缘概率，决定局部残差修正的强度。"""
+    """粗分割熵与学习到的边缘权重共同控制局部残差修正。"""
 
     def __init__(self, channels, out_channels):
         super().__init__()
@@ -177,13 +167,13 @@ class UncertaintyBoundaryHead(nn.Module):
         edge_logits = self.edge(x)                           # [B, 1, h, w]
         attention = self.uncertainty(coarse_logits) * edge_logits.sigmoid()
         refined = x + attention * self.refine(x)
-        return self.classifier(refined), edge_logits         # 粗、细两次分类共享权重
+        return self.classifier(refined)                      # 粗、细两次分类共享权重
 
 
 class BaseModel_03(nn.Module):
     """ResNet-18 四级编码 + 四级 MSTB + 三级差异引导融合 + 边缘细化。"""
 
-    def __init__(self, in_channels=3, out_channels=1, *, pretrained=False,
+    def __init__(self, in_channels=3, out_channels=1, *, pretrained=True,
                  decoder_channels=128, heads=4):
         super().__init__()
         if min(in_channels, out_channels, heads) < 1 or decoder_channels < 4:
@@ -202,139 +192,13 @@ class BaseModel_03(nn.Module):
         self.mstb1 = MSTB(c, heads, (7, 9, 11))
         self.head = UncertaintyBoundaryHead(c, out_channels)
 
-    def forward(self, image: Tensor, return_edge: bool = False):
+    def forward(self, image: Tensor) -> Tensor:
         features = self.encoder(image)
         p1, p2, p3, p4 = (proj(feat) for proj, feat in zip(self.projections, features))
         d4 = self.mstb4(p4)                       # H/32
         d3 = self.mstb3(self.fuse3(d4, p3))       # H/16
         d2 = self.mstb2(self.fuse2(d3, p2))       # H/8
         d1 = self.mstb1(self.fuse1(d2, p1))       # H/4
-        logits, edge = self.head(d1)
-        size = image.shape[-2:]
-        logits = F.interpolate(logits, size=size, mode="bilinear", align_corners=False)
-        if return_edge:
-            edge = F.interpolate(edge, size=size, mode="bilinear", align_corners=False)
-            return logits, edge
-        return logits                              # [B, out_channels, H, W] 原始分数
-
-
-def binary_boundary_loss(logits: Tensor, edge_logits: Tensor, mask: Tensor,
-                         edge_weight: float = 0.2) -> Tensor:
-    """二分类 BCE + soft Dice 损失 + 边缘 BCE。mask 为 [B, 1, H, W] 的 0/1 标签。"""
-    mask = mask.float()
-    logits, edge_logits = logits.float(), edge_logits.float()
-    p = logits.sigmoid()
-    axes = (1, 2, 3)
-    dice = (2 * (p * mask).sum(axes) + 1) / (p.sum(axes) + mask.sum(axes) + 1)
-    # 3×3 邻域内最大值减最小值，提取轮廓两侧的像素。图像外忽略。
-    dilated = F.max_pool2d(mask, 3, stride=1, padding=1)
-    eroded = -F.max_pool2d(-mask, 3, stride=1, padding=1)
-    edge_target = dilated - eroded
-    region_loss = F.binary_cross_entropy_with_logits(logits, mask) + (1 - dice).mean()
-    return region_loss + edge_weight * F.binary_cross_entropy_with_logits(edge_logits, edge_target)
-
-
-def run_boundary_epoch(model, loader, device, threshold, optimizer=None):
-    """沿用项目的二分类指标，在同一次前向中监督分割和边缘。"""
-    from tqdm import tqdm
-    from utils.metrics import BinarySegmentationMetrics
-
-    training = optimizer is not None
-    model.train(training)
-    metrics = BinarySegmentationMetrics(device, threshold)
-    total_loss, samples = 0.0, 0
-    with torch.set_grad_enabled(training):
-        for images, masks in tqdm(loader, desc="Train" if training else "Val"):
-            images, masks = images.to(device), masks.to(device)
-            if training:
-                optimizer.zero_grad(set_to_none=True)
-            logits, edge_logits = model(images, return_edge=True)
-            loss = binary_boundary_loss(logits, edge_logits, masks)
-            if training:
-                loss.backward()
-                optimizer.step()
-            metrics.update(logits, masks)
-            total_loss += loss.item() * images.size(0)
-            samples += images.size(0)
-    return {"loss": total_loss / samples, **metrics.compute()}
-
-
-def train_from_project(config_args, pretrained):
-    """使用项目的配置、数据划分、指标和输出格式，单文件训练入口支持边缘监督。"""
-    import csv
-    from pathlib import Path
-
-    import yaml
-    from torch.utils.data import DataLoader
-
-    from train import format_scores, set_seed
-    from utils.config import load_config
-    from utils.dataset import load_dataset
-
-    config = load_config([*config_args, "--model", "base03"])
-    training, dataset = config["training"], config["dataset"]
-    if dataset["out_channels"] != 1:
-        raise ValueError("项目的二分类数据和联合损失需要 dataset.out_channels=1")
-    config["model"].update(pretrained=pretrained, decoder_channels=128, heads=4)
-    set_seed(training["seed"])
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = BaseModel_03(dataset["in_channels"], 1, pretrained=pretrained).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=training["learning_rate"])
-    train_set, val_set = load_dataset(config)
-    loader_args = dict(batch_size=training["batch_size"], num_workers=training.get("num_workers", 0),
-                       pin_memory=device.type == "cuda")
-    generator = torch.Generator().manual_seed(training["seed"])
-    train_loader = DataLoader(train_set, shuffle=True, generator=generator, **loader_args)
-    val_loader = DataLoader(val_set, shuffle=False, **loader_args)
-
-    root = Path(training["output_dir"]) / "base03"
-    root.mkdir(parents=True, exist_ok=True)
-    with (root / "config.yaml").open("w", encoding="utf-8") as file:
-        yaml.safe_dump(config, file, allow_unicode=True, sort_keys=False)
-    threshold = config.get("metrics", {}).get("threshold", 0.5)
-    best = -1.0
-    names = ("loss", "iou", "miou", "dice", "accuracy", "precision", "recall")
-    fields = ["epoch"] + [f"{split}_{name}" for split in ("train", "val") for name in names]
-    print(f"base03 | {device} | {len(train_set)} train / {len(val_set)} val | {root}")
-    with (root / "history.csv").open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=fields)
-        writer.writeheader()
-        for epoch in range(1, training["epochs"] + 1):
-            train_scores = run_boundary_epoch(model, train_loader, device, threshold, optimizer)
-            val_scores = run_boundary_epoch(model, val_loader, device, threshold)
-            print(f"Epoch {epoch}  Train {format_scores(train_scores)}  Val {format_scores(val_scores)}")
-            row = {"epoch": epoch, **{f"train_{k}": v for k, v in train_scores.items()},
-                   **{f"val_{k}": v for k, v in val_scores.items()}}
-            writer.writerow(row)
-            file.flush()
-            if val_scores["miou"] > best:
-                best = val_scores["miou"]
-                torch.save(model.state_dict(), root / "best.pth")
-
-
-if __name__ == "__main__":
-    import argparse
-    from pathlib import Path
-
-    parser = argparse.ArgumentParser(description="BaseModel_03 前向演示、导出与二分类训练")
-    parser.add_argument("--train", action="store_true", help="使用项目的 --config 和 --root 开始训练")
-    parser.add_argument("--no-pretrained", action="store_true", help="训练时随机初始化 ResNet-18")
-    options, project_args = parser.parse_known_args()
-    if options.train:
-        train_from_project(project_args, pretrained=not options.no_pretrained)
-    else:
-        if project_args:
-            parser.error(f"未知的演示参数 {project_args}")
-        torch.manual_seed(23)
-        model = BaseModel_03(in_channels=3, out_channels=1, pretrained=False).eval()
-        x = torch.rand(1, 3, 256, 256)
-        output_path = Path("onnx/base03.onnx")
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        with torch.no_grad():
-            logits = model(x)
-            print(f"{tuple(x.shape)} -> {tuple(logits.shape)}，参数量 {sum(p.numel() for p in model.parameters()):,}")
-            torch.onnx.export(
-                model, (x,), str(output_path), input_names=["image"], output_names=["logits"],
-                opset_version=18, dynamo=True, external_data=False,
-            )
-        print(f"ONNX 已导出到 {output_path.resolve()}")
+        logits = self.head(d1)
+        # 输出与原图同尺寸的原始分数 [B, out_channels, H, W]。
+        return F.interpolate(logits, size=image.shape[-2:], mode="bilinear", align_corners=False)
